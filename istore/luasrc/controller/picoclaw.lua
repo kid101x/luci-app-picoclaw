@@ -488,6 +488,11 @@ end
 
 -- Verify path is under expected prefix (prevent traversal/injection)
 local function is_safe_tmp_path(path)
+    -- Guard against non-string values (e.g. nil/table returned by some LuCI
+    -- formvalue paths); calling :match() on them crashes the whole request.
+    if type(path) ~= "string" then
+        return false
+    end
     return path:match("^/tmp/luci%-upload") or path:match("^/tmp/")
 end
 
@@ -1021,6 +1026,30 @@ function action_chat_poll()
 end
 
 function action_do()
+    -- Register a file handler BEFORE check_csrf(): check_csrf() calls
+    -- http.formvalue(), which lazily parses the multipart request body. Any
+    -- uploaded file content not captured by a registered handler at that point
+    -- is discarded, and http.formvalue("picoclaw_file") then returns a
+    -- non-string that crashes is_safe_tmp_path(). Stream the upload to a fixed
+    -- temp path and use that path directly in the upload_install branch below.
+    local upload_tmp_path = "/tmp/picoclaw-upload.bin"
+    os.remove(upload_tmp_path)  -- clear any stale file from a previous request
+    local upload_fh
+    http.setfilehandler(function(meta, chunk, eof)
+        if not upload_fh then
+            if not meta or meta.name ~= "picoclaw_file" then return end
+            upload_fh = io.open(upload_tmp_path, "wb")
+            if not upload_fh then return end
+        end
+        if chunk then
+            upload_fh:write(chunk)
+        end
+        if eof then
+            upload_fh:close()
+            upload_fh = nil
+        end
+    end)
+
     if not check_csrf() then return end
 
     local action = http.formvalue("action") or ""
@@ -1093,9 +1122,12 @@ function action_do()
         do_update()
         msg = "更新完成，服务已重启！"
     elseif action == "upload_install" then
-        -- LuCI file upload: http.formvalue returns temp path for file inputs
-        local upload_path = http.formvalue("picoclaw_file") or ""
-        if upload_path == "" then
+        -- Use the fixed temp path populated by the file handler registered
+        -- above. Do NOT call http.formvalue("picoclaw_file") here: on this
+        -- LuCI version it returns a non-string for file inputs, which crashes
+        -- is_safe_tmp_path().
+        local upload_path = upload_tmp_path
+        if not nixio.fs.access(upload_path) then
             msg = "错误：未选择文件"
             ok = false
         else
